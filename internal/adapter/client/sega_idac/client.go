@@ -124,6 +124,7 @@ func (c *SegaIDACClient) GetTeamRanking(ctx context.Context, roundNum int, rankC
 
 func (c *SegaIDACClient) GetCurrentRound(ctx context.Context) (int, error) {
 	url := c.config.GetSegaClientCfg().SegaIDACHost + c.config.GetSegaClientCfg().GetCurrentRoundUrlPath
+	logger.Info(ctx, fmt.Sprintf("request url: %s", url))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return -1, fmt.Errorf("creating request: %w", err)
