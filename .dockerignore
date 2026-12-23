@@ -1,0 +1,7 @@
+# Keep the build context small; the final image is just the static binary anyway.
+.git
+.github
+.vscode
+*.md
+.env
+.env.example
