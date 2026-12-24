@@ -1,0 +1,120 @@
+# CI for mcqueens-tea-cup. On every push to main this:
+#   1. builds the image and pushes it to GHCR tagged with the commit SHA
+#      (immutable tag -> no mutable-:latest re-pull problems, trivial rollbacks), then
+#   2. bumps that tag in the GitOps deployment repo, which Argo CD then syncs to the
+#      cluster. ArgoCD only watches the deployment repo, so this commit is the trigger.
+#
+# ── Required repo secret ───────────────────────────────────────────────────────
+#   DEPLOY_REPO_TOKEN  A fine-grained PAT with "Contents: Read and write" scoped to
+#                      Duke40199/idac-bot-deployment-service. Needed because the
+#                      built-in GITHUB_TOKEN cannot push to a *different* repo.
+#                      Add at: mcqueens_tea_cup → Settings → Secrets and variables
+#                      → Actions → New repository secret.
+#
+# ── One-time GHCR access ───────────────────────────────────────────────────────
+#   The image push uses the built-in GITHUB_TOKEN. The existing package must grant
+#   this repo write access:
+#     GitHub → your Packages → mcqueens-tea-cup → Package settings →
+#     "Manage Actions access" → add Duke40199/mcqueens_tea_cup with the Write role.
+#   (Alternatively, replace the login password below with a PAT that has
+#   write:packages and store it as a secret.)
+
+name: build-and-deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+# Don't run two deploys for the same branch at once; newer push wins.
+concurrency:
+  group: build-and-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: duke40199/mcqueens-tea-cup
+  DEPLOY_REPO: Duke40199/idac-bot-deployment-service
+  OVERLAY_FILE: projects/mcqueens-tea-cup/overlays/local/kustomization.yaml
+  KUSTOMIZE_IMAGE_NAME: mcqueens-tea-cup
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # QEMU + Buildx enable the multi-arch build (matches your manual
+      # `docker buildx --platform linux/amd64,linux/arm64`). If your cluster is
+      # amd64-only, drop arm64 below to roughly halve build time.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tag from commit SHA
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  bump-manifest:
+    needs: build-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the deployment repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+
+      # yq (preinstalled on ubuntu-latest) edits only newTag, preserving the
+      # overlay's comments and layout — unlike `kustomize edit`, which rewrites
+      # the file and strips them.
+      - name: Point the overlay at the new image tag
+        env:
+          NEW_TAG: ${{ needs.build-push.outputs.tag }}
+          IMG: ${{ env.KUSTOMIZE_IMAGE_NAME }}
+        run: |
+          yq -i '(.images[] | select(.name == strenv(IMG)) | .newTag) = strenv(NEW_TAG)' "$OVERLAY_FILE"
+          echo "Updated $OVERLAY_FILE:"
+          grep -A4 '^images:' "$OVERLAY_FILE"
+
+      - name: Commit and push the bump
+        env:
+          NEW_TAG: ${{ needs.build-push.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- "$OVERLAY_FILE"; then
+            echo "newTag unchanged; nothing to deploy."
+            exit 0
+          fi
+          git add "$OVERLAY_FILE"
+          git commit -m "deploy: mcqueens-tea-cup ${NEW_TAG}"
+          git push
